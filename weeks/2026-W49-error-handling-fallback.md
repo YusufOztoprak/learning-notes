@@ -1,17 +1,27 @@
-## AI Backend — Error handling & fallback path (evorag)
+---
+week: 2026-W49
+dates: 30 Nov – 6 Dec 2026
+block: AI Backend — Error handling & fallback path
+topic: Timeouts, transient vs. permanent errors, keyword fallback, 503
+sources:
+  - "No external reading — learned by breaking evorag on purpose and measuring"
+  - "evorag commits 7c6db6e, 760060d, 446836b"
+project: https://github.com/YusufOztoprak/evorag
+tags: [error-handling, fallback, timeouts, openai, postgres, full-text-search, evorag]
+---
 
-*Source: no external reading this week; learned by breaking evorag on purpose and measuring. Code: evorag commits `7c6db6e`, `760060d`, `446836b`.*
+# Week 10 — Error handling & fallback path
 
-### Key concepts
+## Key concepts
 
-**1. Defaults are a decision someone else made for you.**
+### 1. Defaults are a decision someone else made for you
 The OpenAI SDK's defaults: 5 s connect timeout, **600 s read timeout**, **2 retries**. If OpenAI accepts the connection but never answers, one request can wait `3 × 600 s` ≈ half an hour. I measured the other case by pointing the SDK at an address that never answers (`OPENAI_BASE_URL=http://10.255.255.1`):
 
 ```
 3 attempts × 5 s connect timeout + backoff ≈ 16.35 s  →  plain-text 500, no request ID
 ```
 
-**2. Choosing a timeout from data, not from a guess.**
+### 2. Choosing a timeout from data, not from a guess
 Worst-case wait = `(max_retries + 1) × timeout`. My measured embedding latencies: usually 0.2–0.4 s, slowest normal call 3.4 s. → `timeout = 10 s`, `max_retries = 1`, worst case ≈ 20 s.
 - Too short → giving up on calls that would have succeeded.
 - Too long → the user waits for nothing.
@@ -19,7 +29,7 @@ Worst-case wait = `(max_retries + 1) × timeout`. My measured embedding latencie
 
 Note: `timeout=10.0` as a single number applies to every phase, so the **connect** limit also went from 5 s to 10 s. That is why the "unreachable" case got slightly longer (16 s → 20.5 s), while the "hangs after connecting" case dropped from ~30 min to 20 s.
 
-**3. Transient vs. permanent errors.**
+### 3. Transient vs. permanent errors
 Test: *would the same request succeed later without any change on our side?*
 
 | Error | Type | Why |
@@ -34,7 +44,7 @@ Permanent errors get **no fallback**: a fallback would hide a bug or misconfigur
 
 (`APITimeoutError` is a subclass of `APIConnectionError`, so catching the parent covers both.)
 
-**4. A domain error owned by the port.**
+### 4. A domain error owned by the port
 The use case decides on the fallback, so it must catch the error. But importing `openai` in the use case would break the dependency rule. So:
 
 ```
@@ -45,14 +55,14 @@ adapters/openai_embeddings.py  catches openai errors → raises EmbeddingUnavail
 
 Same idea as "the caller owns the interface" (W40), applied to errors. Switching providers would not touch the use case. `raise ... from exc` keeps the original error in the traceback.
 
-**5. Degrade vs. refuse.**
+### 5. Degrade vs. refuse
 Both endpoints hit the *same* transient error. The difference is whether an alternative path exists:
 - **Search** can still produce a useful answer without an embedding — the chunk text is in the database → fall back to full-text search, return `200` with `"mode": "keyword"`.
 - **Ingestion** cannot: a chunk can't be stored without its vector → `503 Service Unavailable` + `Retry-After: 30`, nothing saved (chunks are embedded *before* they are written).
 - `500` = "I have a bug, retrying won't help". `503` = "temporarily unavailable, retry later". The client can act on the difference.
 - The real ingestion fallback ("accept now, embed later") needs a queue → RabbitMQ block.
 
-**6. Postgres full-text search.**
+### 6. Postgres full-text search
 - `to_tsvector('english', text)` → stems + positions, stopwords removed: `'act':3 'herit':5 'natur':1 'select':2 'variat':6` (`on` dropped, position 4 kept empty).
 - `websearch_to_tsquery` joins words with **AND**: `'natur' & 'select' & 'work'` → **0 rows**, because no chunk contains "work". User questions ("How does X work?") almost always contain words the answer doesn't.
 - Fix: join with **OR** (`natur | select | work`) and rank with `ts_rank(..., 1)` (normalized by document length).
@@ -60,7 +70,7 @@ Both endpoints hit the *same* transient error. The difference is whether an alte
 - `to_tsquery` treats `& | ! ( )` as operators, so user input is reduced to words (`\w+`) first — otherwise "C++ & (Rust)!" would be a syntax error exactly when the fallback is needed.
 - The query's expression must match the GIN index expression (`to_tsvector('english', content)`), so `'english'` is passed as a SQL literal, not a bound parameter.
 
-### How I applied it in evorag
+## How I applied it in my project
 
 | | Before | After |
 |---|---|---|
@@ -84,14 +94,14 @@ Both endpoints hit the *same* transient error. The difference is whether an alte
 
 **Reading pytest errors:** `NameError` = missing import · `AttributeError` = wrong name or wrong place · `AssertionError` = code ran, result differs.
 
-### Still unclear
+## Still unclear
 
 - Should the connect timeout be shorter than the read timeout (e.g. `httpx.Timeout(10, connect=3)`)?
 - Large documents embed many chunks in one call — does 10 s cut legitimate ingestion? Needs measuring.
 - If OpenAI is down for minutes, every search still waits ~20 s before falling back. A circuit breaker would skip straight to keyword search after repeated failures.
 - Duplicate documents (same text uploaded 3×) show up as 3 identical hits.
 
-### Blog potential
+## Blog potential
 
 - **"My fallback search found nothing — because Postgres used AND"** — the 0-row result, AND vs OR, and "second nature" matching "natural selection".
 - Transient vs permanent errors: why a fallback for a wrong API key is a bug.
